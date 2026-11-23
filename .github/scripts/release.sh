@@ -42,9 +42,23 @@ echo "::endgroup::"
 echo "::group::Build, scan, smoke-test and publish the image"
 cp "$work/checkpoint.sqlite3" checkpoint.sqlite3
 docker build --platform=linux/amd64 --tag="$image" .
-if ! "$GRYPE" "docker:$image" --only-fixed --fail-on high -o json > "$work/image-scan.json"; then
-    echo "::error::Image scan failed or found a fixable high or critical vulnerability."
-    exit 1
+echo "Scanning $image for fixable vulnerabilities with Grype"
+if "$GRYPE" "docker:$image" --only-fixed --fail-on high -o json > "$work/image-scan.json"; then
+    echo "Image scan passed the high-severity threshold."
+else
+    scan_status=$?
+    if findings=$(jq -er '
+        .matches[]
+        | select(.vulnerability.severity == "High" or .vulnerability.severity == "Critical")
+        | "\(.vulnerability.severity) \(.vulnerability.id) | \(.artifact.name) (\(.artifact.type)) | installed \(.artifact.version) | fixed in \(.vulnerability.fix.versions | join(", "))"
+    ' "$work/image-scan.json"); then
+        printf 'Blocking image vulnerabilities\n%s\n' "$findings"
+    else
+        echo "No high or critical findings could be read from the Grype report. See Grype's error output above."
+    fi
+    echo "::endgroup::"
+    echo "::error::Grype image scan failed with exit code $scan_status. The image was blocked before publication."
+    exit "$scan_status"
 fi
 container_id=$(docker run --rm --detach --cpus=1 --memory=512m --publish=127.0.0.1::8080 "$image")
 local_address=$(docker port "$container_id" 8080/tcp)
